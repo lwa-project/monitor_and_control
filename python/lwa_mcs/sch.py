@@ -91,7 +91,7 @@ def get_active_subsystems() -> List[str]:
     return ss
 
 
-def send_subsystem_command(ss: str, cmd: str="RPT", data: str="SUMMARY") -> Union[str,int,float,bytes,None]:
+def send_subsystem_command(ss: str, cmd: str="RPT", data: Union[str,bytes]="SUMMARY") -> Union[str,int,float,bytes,None]:
     """
     Use MCS/sch to send the given command to the specified subsystem.  For 
     'RPT' commands the value for the MIB is returned, otherwise the refernce
