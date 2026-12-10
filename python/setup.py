@@ -21,7 +21,7 @@ ExtensionModules = [Extension('_mcs', ['lwa_mcs/mcs.c',],
 
 setup(
     name                 = "lwa-mcs",
-    version              = "0.4.1",
+    version              = "0.5.0",
     description          = "LWA MCS interface module", 
     long_description     = "Module for interacting with the LWA MCS softare",
     url                  = "https://github.com/lwa-project/monitor_and_control/", 

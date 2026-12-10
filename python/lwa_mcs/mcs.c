@@ -313,7 +313,7 @@ cleanup:
 PyDoc_STRVAR(send_exec_command_doc, \
 "Given an MCS/exec command name and command argument data, send the command\n\
 to me_exec for processing and return whether or not the command was accepted.");
-    
+
 
 /*
   Module Setup - Function Definitions and Documentation
@@ -331,35 +331,22 @@ static PyMethodDef McsMethods[] = {
 PyDoc_STRVAR(mcs_doc, \
 "Configuration information and basic functions for the LWA-MCS system");
 
+
 /*
   Module Setup - Initialization
 */
 
-PyMODINIT_FUNC PyInit__mcs(void) {
-    PyObject *m, *all;
-    
-    Py_Initialize();
-    
-    // Module definitions and functions
-    static struct PyModuleDef moduledef = { \
-            PyModuleDef_HEAD_INIT, "_mcs", mcs_doc, -1, McsMethods, }; \
-    m = PyModule_Create(&moduledef);
-    if( m == NULL ) {
-        return NULL;
-    }
-    
+static int mcs_exec(PyObject *module) {
     // Version information
-    PyModule_AddObject(m, "__version__", PyUnicode_FromString("0.5"));
+    PyModule_AddObject(module, "__version__", PyUnicode_FromString("0.5.0"));
     
     // Constants
-    PyModule_AddObject(m, "MAX_NDR", PyLong_FromLong(ME_MAX_NDR));
-    
-    PyModule_AddObject(m, "SCH_PATH", PyUnicode_FromString(LWA_SCH_SCP_DIR));
-    
-    PyModule_AddObject(m, "MCS_TIMEOUT", PyLong_FromLong(LWA_PTQ_TIMEOUT));
+    PyModule_AddObject(module, "MAX_NDR", PyLong_FromLong(ME_MAX_NDR));
+    PyModule_AddObject(module, "SCH_PATH", PyUnicode_FromString(LWA_SCH_SCP_DIR));
+    PyModule_AddObject(module, "MCS_TIMEOUT", PyLong_FromLong(LWA_PTQ_TIMEOUT));
     
     // Function listings
-    all = PyList_New(0);
+    PyObject *all = PyList_New(0);
     PyList_Append(all, PyUnicode_FromString("MAX_NDR"));
     PyList_Append(all, PyUnicode_FromString("SCH_PATH"));
     PyList_Append(all, PyUnicode_FromString("MCS_TIMEOUT"));
@@ -368,7 +355,27 @@ PyMODINIT_FUNC PyInit__mcs(void) {
     PyList_Append(all, PyUnicode_FromString("read_mib_ip"));
     PyList_Append(all, PyUnicode_FromString("read_mib"));
     PyList_Append(all, PyUnicode_FromString("send_exec_command"));
-    PyModule_AddObject(m, "__all__", all);
-    
-    return m;
+    PyModule_AddObject(module, "__all__", all);
+    return 0;
+}
+
+static PyModuleDef_Slot mcs_slots[] = {
+    {Py_mod_exec, (void *)&mcs_exec},
+    {0,           NULL}
+};
+
+static PyModuleDef mcs_def = {
+    PyModuleDef_HEAD_INIT,    /* m_base */
+    "_mcs",                   /* m_name */
+    mcs_doc,                  /* m_doc */
+    0,                        /* m_size */
+    McsMethods,               /* m_methods */
+    mcs_slots,                /* m_slots */
+    NULL,                     /* m_traverse */
+    NULL,                     /* m_clear */
+    NULL,                     /* m_free */
+};
+
+PyMODINIT_FUNC PyInit__mcs(void) {
+    return PyModuleDef_Init(&mcs_def);
 }
