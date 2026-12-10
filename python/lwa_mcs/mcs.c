@@ -17,7 +17,7 @@ static PyObject *get_current_time(PyObject *self, PyObject *args, PyObject *kwds
         PyErr_Format(PyExc_RuntimeError, "Invalid parameters");
         goto fail;
     }
-
+    
     LWA_time(&mjd, &mpm);
     
     return Py_BuildValue("(ii)", mjd, mpm);
@@ -30,63 +30,84 @@ PyDoc_STRVAR(get_current_time_doc, \
 "Get the current time as two-element tuple of MJD and MPM");
 
 
-static PyObject *send_sch_command(PyObject *self, PyObject *args, PyObject *kwds) {
-    char *subsystem, *command;
-    Py_buffer data = {0};
-    bool is_text;
-    PyObject *output;
-    if(!PyArg_ParseTuple(args, "sss*", &subsystem, &command, &data)) {
-        PyErr_Format(PyExc_RuntimeError, "Invalid parameters");
-        goto fail;
-    }
-    is_text = PyUnicode_Check(data.obj);
-    
-    struct LWA_cmd_struct cmd; 
+/*
+  Open a TCP connection to the given IP address and port, with send and
+  receive timeouts of LWA_PTQ_TIMEOUT seconds.  Returns the connected socket
+  or, on failure, -1 with a Python exception set.  `errmsg` is the message
+  for the RuntimeError raised if the connection is refused.
+*/
 
-    struct timeval tv;  /* from sys/time.h; included via LWA_MCS.h */
-    struct timezone tz;
-    
-    int sockfd, result;   
+static int connect_to(const char *ip, int port, const char *errmsg) {
+    int sockfd;
     struct sockaddr_in address; /* for network sockets */
-    struct timeval timeout;      
+    struct timeval timeout;
     timeout.tv_sec = LWA_PTQ_TIMEOUT;
     timeout.tv_usec = 0;
-    ssize_t recvd;
     
     sockfd = socket(             /* create socket */
                     AF_INET,     /* domain; network sockets */
                     SOCK_STREAM, /* type (TCP-like) */
                     0);          /* protocol (normally 0) */
+    if( sockfd == -1 ) {
+        PyErr_SetFromErrno(PyExc_OSError);
+        return -1;
+    }
+    
+    memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = inet_addr(LWA_IP_MSE);
-    address.sin_port = htons(LWA_PORT_MSE);
+    address.sin_addr.s_addr = inet_addr(ip);
+    address.sin_port = htons(port);
     setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(struct timeval));
     setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(struct timeval));
     
     /* connect socket to server's socket */
-    result = connect( sockfd, (struct sockaddr *) &address, sizeof(address));
-    if (result==-1) {
+    if( connect(sockfd, (struct sockaddr *) &address, sizeof(address)) == -1 ) {
         close(sockfd);
-        PyErr_Format(PyExc_RuntimeError, "MCS/sch - ms_exec does not appear to be running");
-        goto fail;
+        PyErr_Format(PyExc_RuntimeError, "%s", errmsg);
+        return -1;
     }
+    
+    return sockfd;
+}
 
+
+static PyObject *send_sch_command(PyObject *self, PyObject *args, PyObject *kwds) {
+    char *subsystem, *command;
+    Py_buffer data = {0};
+    bool is_text;
+    int sockfd = -1;
+    PyObject *output = NULL;
+    if(!PyArg_ParseTuple(args, "sss*", &subsystem, &command, &data)) {
+        PyErr_Format(PyExc_RuntimeError, "Invalid parameters");
+        goto cleanup;
+    }
+    is_text = PyUnicode_Check(data.obj);
+    
+    struct LWA_cmd_struct cmd;
+    struct timezone tz;
+    ssize_t recvd;
+    
+    /* validate the command before connecting */
     memset(&cmd, 0, sizeof(struct LWA_cmd_struct));
     if ( !( cmd.sid = LWA_getsid(subsystem) ) ) {
-        close(sockfd);
         PyErr_Format(PyExc_ValueError, "Invalid subsystem name");
-        goto fail;
+        goto cleanup;
     }
     if ( !( cmd.cid = LWA_getcmd(command) ) ) {
-        close(sockfd);
         PyErr_Format(PyExc_ValueError, "Invalid command name");
-        goto fail;
+        goto cleanup;
     }
     if ( data.len > (LWA_CMD_STRUCT_DATA_FIELD_LENGTH - (is_text ? 1 : 0)) ) {
-        close(sockfd);
         PyErr_Format(PyExc_ValueError, "Command argument is too long");
-        goto fail;
+        goto cleanup;
     }
+    
+    sockfd = connect_to(LWA_IP_MSE, LWA_PORT_MSE,
+                        "MCS/sch - ms_exec does not appear to be running");
+    if( sockfd == -1 ) {
+        goto cleanup;
+    }
+    
     gettimeofday(&cmd.tv, &tz);
     memcpy(cmd.data, data.buf, data.len); /* changed in reply */
     cmd.datalen = is_text ? -1 : (int) data.len;
@@ -102,16 +123,14 @@ static PyObject *send_sch_command(PyObject *self, PyObject *args, PyObject *kwds
         cmd.bAccept = 0;
     }
     
-    /* cleanup the buffer */
-    PyBuffer_Release(&data);
-    
     output = Py_BuildValue("(ii)", cmd.ref, cmd.bAccept);
-    close(sockfd);
-    return output;
-
-fail:
+    
+cleanup:
+    if( sockfd != -1 ) {
+        close(sockfd);
+    }
     PyBuffer_Release(&data);
-    return NULL;
+    return output;
 }
 
 PyDoc_STRVAR(send_sch_command_doc, \
@@ -120,45 +139,26 @@ command to ms_exec for processing and return a two-element tuple of the command\
 reference ID and whether or not it was accepted.");
 
 
-static PyObject *read_mib_ip(
-    PyObject *self, PyObject *args, PyObject *kwds) {
+static PyObject *read_mib_ip(PyObject *self, PyObject *args, PyObject *kwds) {
     char *subsystem, *label;
-    PyObject *output;
+    int sockfd = -1;
+    PyObject *output = NULL;
     if(!PyArg_ParseTuple(args, "ss", &subsystem, &label)) {
         PyErr_Format(PyExc_RuntimeError, "Invalid parameters");
-        goto fail;
+        goto cleanup;
     }
     
     struct LWA_mib_entry record;
     struct timeval tv;
-    
     double ts;
-    
-    int sockfd, result;   
-    struct sockaddr_in address; /* for network sockets */
-    struct timeval timeout;      
-    timeout.tv_sec = LWA_PTQ_TIMEOUT;
-    timeout.tv_usec = 0;
     ssize_t recvd;
     
-    sockfd = socket(             /* create socket */
-                    AF_INET,     /* domain; network sockets */
-                    SOCK_STREAM, /* type (TCP-like) */
-                    0);          /* protocol (normally 0) */
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = inet_addr(LWA_IP_MSE);
-    address.sin_port = htons(LWA_PORT_MSE2);
-    setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(struct timeval));
-    setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(struct timeval));
-    
-    /* connect socket to server's socket */
-    result = connect( sockfd, (struct sockaddr *) &address, sizeof(address));
-    if (result==-1) {
-        close(sockfd);
-        PyErr_Format(PyExc_RuntimeError, "MCS/sch - ms_mdre_ip does not appear to be running");
-        goto fail;
+    sockfd = connect_to(LWA_IP_MSE, LWA_PORT_MSE2,
+                        "MCS/sch - ms_mdre_ip does not appear to be running");
+    if( sockfd == -1 ) {
+        goto cleanup;
     }
-
+    
     memset(&record, 0, sizeof(struct LWA_mib_entry));
     strcpy(record.ss, subsystem);
     strcpy(record.label, label);
@@ -166,25 +166,24 @@ static PyObject *read_mib_ip(
     if ( recvd != -1 ) {
         recvd = read(sockfd, &record, sizeof(struct LWA_mib_entry));
         if ( recvd != (ssize_t) sizeof(struct LWA_mib_entry)) {
-            close(sockfd);
             PyErr_Format(PyExc_RuntimeError, "MCS/sch - failed to read MIB value");
-            goto fail;
+            goto cleanup;
         }
     } else {
-        close(sockfd);
         PyErr_Format(PyExc_RuntimeError, "MCS/sch - failed to request MIB value");
-        goto fail;
+        goto cleanup;
     }
     
     tv = record.last_change;
     ts = tv.tv_sec + tv.tv_usec/1e6;
     output = Py_BuildValue("(y#f)", record.val, MIB_VAL_FIELD_LENGTH, ts);
-    close(sockfd);
+    
+cleanup:
+    if( sockfd != -1 ) {
+        close(sockfd);
+    }
     return output;
-
-fail:
-    return NULL;
-} 
+}
 
 PyDoc_STRVAR(read_mib_ip_doc, \
 "Given a subsystem name and a MIB label, read the MIB from the ms_mdre_ip\n\
@@ -193,24 +192,23 @@ and the timestamp of when the value was last updated.\n\
 \n\
 .. note:\n\
     The value itself may be null padded");
-      
+
 
 static PyObject *read_mib(PyObject *self, PyObject *args, PyObject *kwds) {
     char *subsystem, *mib_label;
-    PyObject *output;
+    GDBM_FILE dbm_ptr = NULL;
+    PyObject *output = NULL;
     if(!PyArg_ParseTuple(args, "ss", &subsystem, &mib_label)) {
         PyErr_Format(PyExc_RuntimeError, "Invalid parameters");
-        goto fail;
+        goto cleanup;
     }
     
     /* dbm-related variables */
     char dbm_filename[256];
-    GDBM_FILE dbm_ptr;
     struct dbm_record record;
     datum datum_key;
     datum datum_data;
     
-    char label[MIB_LABEL_FIELD_LENGTH];     /* this is the key for dbm */
     char key[MIB_LABEL_FIELD_LENGTH];
     struct timeval tv;  /* from sys/time.h; included via LWA_MCS.h */
     
@@ -221,7 +219,7 @@ static PyObject *read_mib(PyObject *self, PyObject *args, PyObject *kwds) {
     dbm_ptr = gdbm_open(dbm_filename, 0, GDBM_READER, 0, NULL);
     if (!dbm_ptr) {
         PyErr_Format(PyExc_ValueError, "Invalid subsystem name");
-        goto fail;
+        goto cleanup;
     }
     
     sprintf(key, "%s", mib_label);
@@ -232,19 +230,19 @@ static PyObject *read_mib(PyObject *self, PyObject *args, PyObject *kwds) {
         memcpy( &record, datum_data.dptr, datum_data.dsize );
         free(datum_data.dptr);
     } else {
-        gdbm_close(dbm_ptr);
         PyErr_Format(PyExc_ValueError, "Invalid MIB label");
-        goto fail;
+        goto cleanup;
     }
     tv = record.last_change;
     ts = tv.tv_sec + tv.tv_usec/1e6;
-    
+
     output = Py_BuildValue("(yy#f)", record.type_dbm, record.val, MIB_VAL_FIELD_LENGTH, ts);
-    gdbm_close(dbm_ptr);
-    return output;
     
-fail:
-    return NULL;
+cleanup:
+    if( dbm_ptr ) {
+        gdbm_close(dbm_ptr);
+    }
+    return output;
 }
 
 PyDoc_STRVAR(read_mib_doc, \
@@ -259,39 +257,17 @@ value itself, and the timestamp of when the value was last updated.\n\
 static PyObject *send_exec_command(PyObject *self, PyObject *args, PyObject *kwds) {
     char *command, *data;
     int status;
-    PyObject *output;
+    int sockfd = -1;
+    PyObject *output = NULL;
     if(!PyArg_ParseTuple(args, "ss", &command, &data)) {
         PyErr_Format(PyExc_RuntimeError, "Invalid parameters");
-        goto fail;
+        goto cleanup;
     }
     
     struct me_cmd_struct cmd;
-    
-    int sockfd, result;   
-    struct sockaddr_in address; /* for network sockets */
-    struct timeval timeout;      
-    timeout.tv_sec = LWA_PTQ_TIMEOUT;
-    timeout.tv_usec = 0;
     ssize_t recvd;
     
-    sockfd = socket(             /* create socket */
-                    AF_INET,     /* domain; network sockets */
-                    SOCK_STREAM, /* type (TCP-like) */
-                    0);          /* protocol (normally 0) */
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = inet_addr(LWA_IP_MEE);
-    address.sin_port = htons(LWA_PORT_MEE);
-    setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(struct timeval));
-    setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(struct timeval));
-    
-    /* connect socket to server's socket */
-    result = connect( sockfd, (struct sockaddr *) &address, sizeof(address));
-    if (result==-1) {
-        close(sockfd);
-        PyErr_Format(PyExc_RuntimeError, "MCS/exec - me_exec does not appear to be running");
-        goto fail;
-    }
-    
+    /* validate the command before connecting */
     memset(&cmd, 0, sizeof(struct me_cmd_struct));
     if( !strcmp("NUL", command) ) {
         cmd.cmd = ME_CMD_NUL;
@@ -300,11 +276,17 @@ static PyObject *send_exec_command(PyObject *self, PyObject *args, PyObject *kwd
     } else if( !strcmp("STP", command) ) {
         cmd.cmd = ME_CMD_STP;
     } else {
-        close(sockfd);
         PyErr_Format(PyExc_ValueError, "Invalid command name");
-        goto fail;
+        goto cleanup;
     }
     strcpy(cmd.args, data);
+    
+    sockfd = connect_to(LWA_IP_MEE, LWA_PORT_MEE,
+                        "MCS/exec - me_exec does not appear to be running");
+    if( sockfd == -1 ) {
+        goto cleanup;
+    }
+    
     recvd = write(sockfd, &cmd, sizeof(struct me_cmd_struct));
     if ( recvd != -1 ) {
         recvd = read(sockfd, &cmd, sizeof(struct me_cmd_struct));
@@ -320,11 +302,12 @@ static PyObject *send_exec_command(PyObject *self, PyObject *args, PyObject *kwd
         status = 0;
     }
     output = Py_BuildValue("i", status);
-    close(sockfd);
+    
+cleanup:
+    if( sockfd != -1 ) {
+        close(sockfd);
+    }
     return output;
-
-fail:
-    return NULL;
 }
 
 PyDoc_STRVAR(send_exec_command_doc, \
@@ -356,7 +339,7 @@ PyMODINIT_FUNC PyInit__mcs(void) {
     PyObject *m, *all;
     
     Py_Initialize();
-
+    
     // Module definitions and functions
     static struct PyModuleDef moduledef = { \
             PyModuleDef_HEAD_INIT, "_mcs", mcs_doc, -1, McsMethods, }; \
@@ -386,6 +369,6 @@ PyMODINIT_FUNC PyInit__mcs(void) {
     PyList_Append(all, PyUnicode_FromString("read_mib"));
     PyList_Append(all, PyUnicode_FromString("send_exec_command"));
     PyModule_AddObject(m, "__all__", all);
-
+    
     return m;
 }
