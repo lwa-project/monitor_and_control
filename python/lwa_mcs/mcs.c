@@ -4,6 +4,7 @@
 #include "me.h"
 
 #include <stdio.h>
+#include <stdbool.h>
 #include <gdbm.h>
 #include <sys/socket.h>
 #include <netinet/in.h> /* for network sockets */
@@ -30,12 +31,15 @@ PyDoc_STRVAR(get_current_time_doc, \
 
 
 static PyObject *send_sch_command(PyObject *self, PyObject *args, PyObject *kwds) {
-    char *subsystem, *command, *data;
+    char *subsystem, *command;
+    Py_buffer data = {0};
+    bool is_text;
     PyObject *output;
-    if(!PyArg_ParseTuple(args, "sss", &subsystem, &command, &data)) {
+    if(!PyArg_ParseTuple(args, "sss*", &subsystem, &command, &data)) {
         PyErr_Format(PyExc_RuntimeError, "Invalid parameters");
         goto fail;
     }
+    is_text = PyUnicode_Check(data.obj);
     
     struct LWA_cmd_struct cmd; 
 
@@ -78,9 +82,14 @@ static PyObject *send_sch_command(PyObject *self, PyObject *args, PyObject *kwds
         PyErr_Format(PyExc_ValueError, "Invalid command name");
         goto fail;
     }
+    if ( data.len > (LWA_CMD_STRUCT_DATA_FIELD_LENGTH - (is_text ? 1 : 0)) ) {
+        close(sockfd);
+        PyErr_Format(PyExc_ValueError, "Command argument is too long");
+        goto fail;
+    }
     gettimeofday(&cmd.tv, &tz);
-    strcpy(cmd.data, data); /* changed in reply */
-    cmd.datalen = -1;
+    memcpy(cmd.data, data.buf, data.len); /* changed in reply */
+    cmd.datalen = is_text ? -1 : (int) data.len;
     recvd = write(sockfd, &cmd, sizeof(struct LWA_cmd_struct));
     if ( recvd != -1 ) {
         recvd = read(sockfd, &cmd, sizeof(struct LWA_cmd_struct));
@@ -93,11 +102,15 @@ static PyObject *send_sch_command(PyObject *self, PyObject *args, PyObject *kwds
         cmd.bAccept = 0;
     }
     
+    /* cleanup the buffer */
+    PyBuffer_Release(&data);
+    
     output = Py_BuildValue("(ii)", cmd.ref, cmd.bAccept);
     close(sockfd);
     return output;
 
 fail:
+    PyBuffer_Release(&data);
     return NULL;
 }
 
