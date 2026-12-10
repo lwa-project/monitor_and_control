@@ -15,7 +15,7 @@ libraries.extend(config.libraries)
 extra_link_args = []
 extra_link_args.extend(['-L%s' % ldir for ldir in config.library_dirs])
 
-ExtensionModules = [Extension('_mcs', ['lwa_mcs/_mcs.c',],
+ExtensionModules = [Extension('_mcs', ['lwa_mcs/mcs.c',],
                               include_dirs=include_dirs, libraries=libraries,
                               extra_link_args=extra_link_args),]
 
